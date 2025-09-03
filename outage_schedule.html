@@ -1,0 +1,556 @@
+<script type="text/javascript">
+        var gk_isXlsx = false;
+        var gk_xlsxFileLookup = {};
+        var gk_fileData = {};
+        function filledCell(cell) {
+          return cell !== '' && cell != null;
+        }
+        function loadFileData(filename) {
+        if (gk_isXlsx && gk_xlsxFileLookup[filename]) {
+            try {
+                var workbook = XLSX.read(gk_fileData[filename], { type: 'base64' });
+                var firstSheetName = workbook.SheetNames[0];
+                var worksheet = workbook.Sheets[firstSheetName];
+
+                // Convert sheet to JSON to filter blank rows
+                var jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1, blankrows: false, defval: '' });
+                // Filter out blank rows (rows where all cells are empty, null, or undefined)
+                var filteredData = jsonData.filter(row => row.some(filledCell));
+
+                // Heuristic to find the header row by ignoring rows with fewer filled cells than the next row
+                var headerRowIndex = filteredData.findIndex((row, index) =>
+                  row.filter(filledCell).length >= filteredData[index + 1]?.filter(filledCell).length
+                );
+                // Fallback
+                if (headerRowIndex === -1 || headerRowIndex > 25) {
+                  headerRowIndex = 0;
+                }
+
+                // Convert filtered JSON back to CSV
+                var csv = XLSX.utils.aoa_to_sheet(filteredData.slice(headerRowIndex)); // Create a new sheet from filtered array of arrays
+                csv = XLSX.utils.sheet_to_csv(csv, { header: 1 });
+                return csv;
+            } catch (e) {
+                console.error(e);
+                return "";
+            }
+        }
+        return gk_fileData[filename] || "";
+        }
+        </script><!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>停電時程與廠商衝突偵測（含記憶與新增功能）</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { font-family: Arial, sans-serif; }
+        table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+        th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+        th { background-color: #f2f2f2; }
+        .conflict-high { background-color: #f8d7da; } /* 重疊25天以上：紅色 */
+        .conflict-medium { background-color: #ffe5b4; } /* 重疊10-24天：橙色 */
+        .conflict-low { background-color: #d4edda; } /* 重疊9天以下：綠色 */
+        .date-mismatch { background-color: #fff3cd; } /* 日期不一致：黃色 */
+        .summer-error { background-color: #ffcccb; } /* 夏季日期未允許：淺紅 */
+        .completed { background-color: #e0e0e0; } /* 已完工：灰色 */
+        .error { color: red; }
+        .valid { color: green; }
+        select, input[type="date"], input[type="checkbox"], input[type="text"] { width: 100%; padding: 4px; }
+        .add-button { font-size: 0.8rem; padding: 2px 6px; }
+    </style>
+</head>
+<body class="p-6">
+    <h1 class="text-2xl font-bold mb-4">停電時程與廠商衝突偵測（含記憶與新增功能）</h1>
+    <p class="mb-4">請選擇或新增線路名稱和廠商，輸入標段編號（可留空）、停電日期，並勾選「是否可夏季停電」。輸入內容會自動儲存，重新整理後保留，除非點擊「清除資料」。系統會檢查：
+        <ul class="list-disc ml-6">
+            <li>同一線路的各標段停電時程是否一致（開始與結束日期相同，僅對「待停電」和「進行中」工程）。</li>
+            <li>同一廠商的多條線路（或標段）是否有時程重疊，並根據重疊天數標色：25天以上（紅色）、10-24天（橙色）、9天以下（綠色，僅對「待停電」和「進行中」工程）。</li>
+            <li>若未勾選「是否可夏季停電」，日期需在9月1日到次年5月31日；勾選後可選全年。</li>
+            <li>「已完工」工程標記為灰色，匯出時包含狀態，不參與衝突檢查。</li>
+            <li>停電天數包含開始與結束日期（計算天數+1）。</li>
+        </ul>
+    </p>
+    <button class="bg-blue-500 text-white px-4 py-2 rounded mb-4" onclick="addRow()">新增列</button>
+    <button class="bg-green-500 text-white px-4 py-2 rounded mb-4 ml-2" onclick="exportData()">匯出資料 (JSON)</button>
+    <button class="bg-red-500 text-white px-4 py-2 rounded mb-4 ml-2" onclick="clearData()">清除資料</button>
+    <table id="scheduleTable">
+        <thead>
+            <tr>
+                <th>線路名稱</th>
+                <th>標段編號</th>
+                <th>負責廠商</th>
+                <th>停電開始日期</th>
+                <th>停電結束日期</th>
+                <th>停電天數</th>
+                <th>是否可夏季停電</th>
+                <th>工程狀態</th>
+                <th>狀態</th>
+                <th>操作</th>
+            </tr>
+        </thead>
+        <tbody id="tableBody">
+            <!-- 初始無資料，需手動新增或從 localStorage 載入 -->
+        </tbody>
+    </table>
+    <div id="conflictMessage" class="mt-4 text-red-600"></div>
+
+    <script>
+        // 初始化線路和廠商清單
+        let lines = ['霧峰~中港、中寮一路', '霧峰~中港、中寮二路', '后里~中科', '天輪~龍潭山線', '天輪~龍潭海線', '天輪~龍潭山海線', '峨嵋~義和白線', '頂湖~龍潭紅線', '頂湖~龍潭白線', '頂湖~龍潭紅白線', '汐止~板橋紅線', '汐止~板橋白線', '汐止~板橋紅白線'];
+        let vendors = ['永磊實業有限公司', '保成電氣工程有限公司', '順程電氣工程有限公司', '均陽國際工程有限公司', '予揚工程有限公司', '明祿工程有限公司', '陞揚興業有限公司', '芫塏電氣工程有限公司', '益大企業有限公司', '俊雄工程有限公司', '再立工程有限公司', '永富開發工程有限公司'];
+
+        // 從 localStorage 載入線路和廠商清單
+        function loadLists() {
+            const savedLines = localStorage.getItem('customLines');
+            const savedVendors = localStorage.getItem('customVendors');
+            if (savedLines) lines = JSON.parse(savedLines);
+            if (savedVendors) vendors = JSON.parse(savedVendors);
+        }
+
+        // 儲存線路和廠商清單到 localStorage
+        function saveLists() {
+            localStorage.setItem('customLines', JSON.stringify(lines));
+            localStorage.setItem('customVendors', JSON.stringify(vendors));
+        }
+
+        // 計算日期差異（天數，包含開始與結束日期）
+        function getDaysDifference(startDate, endDate) {
+            const start = new Date(startDate);
+            const end = new Date(endDate);
+            return Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1;
+        }
+
+        // 計算重疊天數
+        function getOverlapDays(start1, end1, start2, end2) {
+            const start = new Date(Math.max(new Date(start1), new Date(start2)));
+            const end = new Date(Math.min(new Date(end1), new Date(end2)));
+            return Math.max(0, Math.ceil((end - start) / (1000 * 60 * 60 * 24)) + 1);
+        }
+
+        // 檢查是否包含夏季（6~8月）
+        function isSummerPeriod(startDate, endDate) {
+            const start = new Date(startDate);
+            const end = new Date(endDate);
+            const startMonth = start.getMonth(); // 0-11 (5=6月, 6=7月, 7=8月)
+            const endMonth = end.getMonth();
+            return (startMonth >= 5 && startMonth <= 7) || (endMonth >= 5 && endMonth <= 7);
+        }
+
+        // 檢查日期是否在非夏季範圍（9月1日到次年5月31日）
+        function isNonSummerPeriod(date) {
+            const d = new Date(date);
+            const month = d.getMonth();
+            return (month >= 8 || month <= 4);
+        }
+
+        // 檢查兩段時間是否重疊
+        function isOverlapping(start1, end1, start2, end2) {
+            return start1 <= end2 && start2 <= end1;
+        }
+
+        // 更新日期選擇器的限制
+        function updateDateRestrictions(row) {
+            const summerAllowed = row.cells[6].querySelector('input').checked;
+            const startDateInput = row.cells[3].querySelector('input');
+            const endDateInput = row.cells[4].querySelector('input');
+            const year = new Date().getFullYear();
+            if (!summerAllowed) {
+                startDateInput.setAttribute('min', `${year}-09-01`);
+                startDateInput.setAttribute('max', `${year + 1}-05-31`);
+                endDateInput.setAttribute('min', `${year}-09-01`);
+                endDateInput.setAttribute('max', `${year + 1}-05-31`);
+                // 若當前日期在夏季，清除選擇
+                if (startDateInput.value && !isNonSummerPeriod(startDateInput.value)) {
+                    startDateInput.value = '';
+                }
+                if (endDateInput.value && !isNonSummerPeriod(endDateInput.value)) {
+                    endDateInput.value = '';
+                }
+            } else {
+                startDateInput.removeAttribute('min');
+                startDateInput.removeAttribute('max');
+                endDateInput.removeAttribute('min');
+                endDateInput.removeAttribute('max');
+            }
+            saveData();
+            checkConflicts();
+        }
+
+        // 新增線路名稱
+        function addLine(row) {
+            const newLine = prompt('請輸入新的線路名稱：');
+            if (newLine && newLine.trim() && !lines.includes(newLine.trim())) {
+                lines.push(newLine.trim());
+                saveLists();
+                updateLineSelects();
+                row.cells[0].querySelector('select').value = newLine.trim();
+                saveData();
+                checkConflicts();
+            } else if (newLine && lines.includes(newLine.trim())) {
+                alert('此線路名稱已存在！');
+            }
+        }
+
+        // 新增廠商
+        function addVendor(row) {
+            const newVendor = prompt('請輸入新的廠商名稱：');
+            if (newVendor && newVendor.trim() && !vendors.includes(newVendor.trim())) {
+                vendors.push(newVendor.trim());
+                saveLists();
+                updateVendorSelects();
+                row.cells[2].querySelector('select').value = newVendor.trim();
+                saveData();
+                checkConflicts();
+            } else if (newVendor && vendors.includes(newVendor.trim())) {
+                alert('此廠商名稱已存在！');
+            }
+        }
+
+        // 更新所有線路下拉選單
+        function updateLineSelects() {
+            const lineSelects = document.querySelectorAll('#tableBody select.line-select');
+            lineSelects.forEach(select => {
+                const currentValue = select.value;
+                select.innerHTML = `
+                    <option value="">選擇線路</option>
+                    ${lines.map(line => `<option value="${line}" ${currentValue === line ? 'selected' : ''}>${line}</option>`).join('')}
+                `;
+            });
+        }
+
+        // 更新所有廠商下拉選單
+        function updateVendorSelects() {
+            const vendorSelects = document.querySelectorAll('#tableBody select.vendor-select');
+            vendorSelects.forEach(select => {
+                const currentValue = select.value;
+                select.innerHTML = `
+                    <option value="">選擇廠商</option>
+                    ${vendors.map(vendor => `<option value="${vendor}" ${currentValue === vendor ? 'selected' : ''}>${vendor}</option>`).join('')}
+                `;
+            });
+        }
+
+        // 檢查衝突和日期一致性
+        function checkConflicts() {
+            const rows = document.querySelectorAll('#tableBody tr');
+            const conflicts = [];
+            const dateMismatches = [];
+            const summerErrors = [];
+            const data = [];
+
+            // 收集資料並檢查有效性
+            rows.forEach((row, index) => {
+                const line = row.cells[0].querySelector('select').value;
+                const section = row.cells[1].querySelector('input').value.trim();
+                const vendor = row.cells[2].querySelector('select').value;
+                const startDate = row.cells[3].querySelector('input').value;
+                const endDate = row.cells[4].querySelector('input').value;
+                const summerAllowed = row.cells[6].querySelector('input').checked;
+                const status = row.cells[7].querySelector('select').value;
+
+                // 檢查資料完整性
+                const missingFields = [];
+                if (!line) missingFields.push('線路名稱');
+                if (!vendor) missingFields.push('廠商');
+                if (!startDate) missingFields.push('開始日期');
+                if (!endDate) missingFields.push('結束日期');
+
+                if (missingFields.length > 0) {
+                    row.cells[8].textContent = `缺少：${missingFields.join(', ')}`;
+                    row.cells[8].classList.add('error');
+                    row.classList.remove('conflict-high', 'conflict-medium', 'conflict-low', 'date-mismatch', 'summer-error', 'completed');
+                    if (status === 'completed') row.classList.add('completed');
+                    return;
+                }
+
+                // 檢查日期有效性（開始日期不晚於結束日期）
+                const duration = getDaysDifference(startDate, endDate);
+                if (duration <= 0) {
+                    row.cells[8].textContent = '無效：結束日期早於開始日期';
+                    row.cells[8].classList.add('error');
+                    row.classList.remove('conflict-high', 'conflict-medium', 'conflict-low', 'date-mismatch', 'summer-error', 'completed');
+                    if (status === 'completed') row.classList.add('completed');
+                    return;
+                }
+
+                // 檢查夏季日期限制
+                if (!summerAllowed && isSummerPeriod(startDate, endDate)) {
+                    summerErrors.push({ index, line, section: section || '無標段' });
+                }
+
+                row.cells[5].textContent = duration + ' 天';
+                data.push({ index, line, section, vendor, startDate, endDate, summerAllowed, status });
+            });
+
+            // 檢查同一線路的日期一致性（僅對待停電和進行中的工程）
+            const linesMap = {};
+            data.forEach(item => {
+                if (item.status !== 'completed') {
+                    if (!linesMap[item.line]) linesMap[item.line] = [];
+                    linesMap[item.line].push(item);
+                }
+            });
+
+            Object.keys(linesMap).forEach(line => {
+                const sections = linesMap[line];
+                if (sections.length > 1) {
+                    const baseStart = sections[0].startDate;
+                    const baseEnd = sections[0].endDate;
+                    sections.forEach((section, i) => {
+                        if (i > 0 && (section.startDate !== baseStart || section.endDate !== baseEnd)) {
+                            dateMismatches.push({
+                                line,
+                                section1: sections[0].section || '無標段',
+                                section2: section.section || '無標段',
+                                index1: sections[0].index,
+                                index2: section.index
+                            });
+                        }
+                    });
+                }
+            });
+
+            // 檢查同一廠商的時程衝突（僅對待停電和進行中的工程）
+            data.forEach((item1, i) => {
+                if (item1.status === 'completed') return;
+                data.forEach((item2, j) => {
+                    if (i >= j || item2.status === 'completed') return;
+                    if (item1.vendor === item2.vendor && isOverlapping(item1.startDate, item1.endDate, item2.startDate, item2.endDate)) {
+                        const overlapDays = getOverlapDays(item1.startDate, item1.endDate, item2.startDate, item2.endDate);
+                        conflicts.push({
+                            row1: item1.index,
+                            row2: item2.index,
+                            vendor: item1.vendor,
+                            line1: item1.line,
+                            line2: item2.line,
+                            section1: item1.section || '無標段',
+                            section2: item2.section || '無標段',
+                            overlapDays
+                        });
+                    }
+                });
+            });
+
+            // 更新狀態並標記問題
+            rows.forEach((row, index) => {
+                const dateMismatch = dateMismatches.find(d => d.index1 === index || d.index2 === index);
+                const conflict = conflicts.find(c => c.row1 === index || c.row2 === index);
+                const summerError = summerErrors.find(w => w.index === index);
+                const status = row.cells[7].querySelector('select').value;
+
+                row.classList.remove('conflict-high', 'conflict-medium', 'conflict-low', 'date-mismatch', 'summer-error', 'completed');
+                if (status === 'completed') {
+                    row.classList.add('completed');
+                    row.cells[8].textContent = '已完工';
+                    row.cells[8].classList.remove('error', 'valid');
+                } else if (dateMismatch) {
+                    row.classList.add('date-mismatch');
+                    row.cells[8].textContent = `日期不一致：${dateMismatch.line} 的 ${dateMismatch.section1} 與 ${dateMismatch.section2}`;
+                    row.cells[8].classList.add('error');
+                } else if (conflict) {
+                    if (conflict.overlapDays >= 25) {
+                        row.classList.add('conflict-high');
+                    } else if (conflict.overlapDays >= 10) {
+                        row.classList.add('conflict-medium');
+                    } else {
+                        row.classList.add('conflict-low');
+                    }
+                    row.cells[8].textContent = `衝突：${conflict.vendor} 的 ${conflict.line1} (${conflict.section1}) 與 ${conflict.line2} (${conflict.section2}) 重疊 ${conflict.overlapDays} 天`;
+                    row.cells[8].classList.add('error');
+                } else if (summerError) {
+                    row.classList.add('summer-error');
+                    row.cells[8].textContent = `夏季停電未允許：${summerError.line} (${summerError.section})`;
+                    row.cells[8].classList.add('error');
+                } else {
+                    if (!row.cells[8].textContent.startsWith('缺少：') && !row.cells[8].textContent.startsWith('無效：')) {
+                        row.cells[8].textContent = '無衝突';
+                        row.cells[8].classList.remove('error');
+                        row.cells[8].classList.add('valid');
+                    }
+                }
+            });
+
+            // 顯示問題訊息
+            const conflictMessage = document.getElementById('conflictMessage');
+            let messages = [];
+            if (dateMismatches.length > 0) {
+                messages.push('日期不一致：<br>' + dateMismatches.map(d => `${d.line} 的 ${d.section1} 與 ${d.section2} 停電時程不一致`).join('<br>'));
+            }
+            if (conflicts.length > 0) {
+                messages.push('時程衝突：<br>' + conflicts.map(c => `${c.vendor} 的 ${c.line1} (${c.section1}) 與 ${c.line2} (${c.section2}) 重疊 ${c.overlapDays} 天`).join('<br>'));
+            }
+            if (summerErrors.length > 0) {
+                messages.push('夏季停電未允許：<br>' + summerErrors.map(w => `${w.line} (${w.section}) 未勾選可夏季停電`).join('<br>'));
+            }
+            if (messages.length > 0) {
+                conflictMessage.innerHTML = messages.join('<br><br>');
+                conflictMessage.classList.add('error');
+                conflictMessage.classList.remove('valid');
+            } else {
+                conflictMessage.textContent = '無衝突且日期一致';
+                conflictMessage.classList.add('valid');
+                conflictMessage.classList.remove('error');
+            }
+        }
+
+        // 儲存資料到 localStorage
+        function saveData() {
+            const rows = document.querySelectorAll('#tableBody tr');
+            const data = [];
+            rows.forEach(row => {
+                const line = row.cells[0].querySelector('select').value;
+                const section = row.cells[1].querySelector('input').value.trim();
+                const vendor = row.cells[2].querySelector('select').value;
+                const startDate = row.cells[3].querySelector('input').value;
+                const endDate = row.cells[4].querySelector('input').value;
+                const summerAllowed = row.cells[6].querySelector('input').checked;
+                const status = row.cells[7].querySelector('select').value;
+                data.push({ line, section, vendor, startDate, endDate, summerAllowed, status });
+            });
+            localStorage.setItem('outageSchedule', JSON.stringify(data));
+        }
+
+        // 從 localStorage 載入資料
+        function loadData() {
+            loadLists();
+            const savedData = localStorage.getItem('outageSchedule');
+            if (savedData) {
+                const data = JSON.parse(savedData);
+                data.forEach(item => {
+                    const row = document.createElement('tr');
+                    const year = new Date().getFullYear();
+                    row.innerHTML = `
+                        <td>
+                            <div class="flex items-center">
+                                <select class="line-select w-full border rounded px-2">
+                                    <option value="">選擇線路</option>
+                                    ${lines.map(line => `<option value="${line}" ${item.line === line ? 'selected' : ''}>${line}</option>`).join('')}
+                                </select>
+                                <button class="bg-blue-500 text-white px-2 py-1 rounded ml-2 add-button" onclick="addLine(this.parentElement.parentElement)">新增</button>
+                            </div>
+                        </td>
+                        <td><input type="text" class="w-full border rounded px-2" value="${item.section || ''}"></td>
+                        <td>
+                            <div class="flex items-center">
+                                <select class="vendor-select w-full border rounded px-2">
+                                    <option value="">選擇廠商</option>
+                                    ${vendors.map(vendor => `<option value="${vendor}" ${item.vendor === vendor ? 'selected' : ''}>${vendor}</option>`).join('')}
+                                </select>
+                                <button class="bg-blue-500 text-white px-2 py-1 rounded ml-2 add-button" onclick="addVendor(this.parentElement.parentElement)">新增</button>
+                            </div>
+                        </td>
+                        <td><input type="date" class="w-full border rounded px-2" ${item.summerAllowed ? '' : `min="${year}-09-01" max="${year + 1}-05-31"`} value="${item.startDate || ''}"></td>
+                        <td><input type="date" class="w-full border rounded px-2" ${item.summerAllowed ? '' : `min="${year}-09-01" max="${year + 1}-05-31"`} value="${item.endDate || ''}"></td>
+                        <td class="duration"></td>
+                        <td><input type="checkbox" class="h-5 w-5" ${item.summerAllowed ? 'checked' : ''} onchange="updateDateRestrictions(this.parentElement.parentElement)"></td>
+                        <td>
+                            <select class="w-full border rounded px-2">
+                                <option value="pending" ${item.status === 'pending' ? 'selected' : ''}>待停電</option>
+                                <option value="ongoing" ${item.status === 'ongoing' || !item.status ? 'selected' : ''}>進行中</option>
+                                <option value="completed" ${item.status === 'completed' ? 'selected' : ''}>已完工</option>
+                            </select>
+                        </td>
+                        <td class="status"></td>
+                        <td><button class="bg-red-500 text-white px-2 py-1 rounded" onclick="deleteRow(this)">刪除</button></td>
+                    `;
+                    document.getElementById('tableBody').appendChild(row);
+                    row.querySelectorAll('select, input').forEach(input => input.addEventListener('input', () => { checkConflicts(); saveData(); }));
+                    row.querySelector('input[type="checkbox"]').addEventListener('change', () => updateDateRestrictions(row));
+                });
+                checkConflicts();
+            }
+        }
+
+        // 清除資料
+        function clearData() {
+            localStorage.removeItem('outageSchedule');
+            document.getElementById('tableBody').innerHTML = '';
+            checkConflicts();
+        }
+
+        // 新增列
+        function addRow() {
+            const tbody = document.getElementById('tableBody');
+            const row = document.createElement('tr');
+            const year = new Date().getFullYear();
+            row.innerHTML = `
+                <td>
+                    <div class="flex items-center">
+                        <select class="line-select w-full border rounded px-2">
+                            <option value="">選擇線路</option>
+                            ${lines.map(line => `<option value="${line}">${line}</option>`).join('')}
+                        </select>
+                        <button class="bg-blue-500 text-white px-2 py-1 rounded ml-2 add-button" onclick="addLine(this.parentElement.parentElement)">新增</button>
+                    </div>
+                </td>
+                <td><input type="text" class="w-full border rounded px-2"></td>
+                <td>
+                    <div class="flex items-center">
+                        <select class="vendor-select w-full border rounded px-2">
+                            <option value="">選擇廠商</option>
+                            ${vendors.map(vendor => `<option value="${vendor}">${vendor}</option>`).join('')}
+                        </select>
+                        <button class="bg-blue-500 text-white px-2 py-1 rounded ml-2 add-button" onclick="addVendor(this.parentElement.parentElement)">新增</button>
+                    </div>
+                </td>
+                <td><input type="date" class="w-full border rounded px-2" min="${year}-09-01" max="${year + 1}-05-31"></td>
+                <td><input type="date" class="w-full border rounded px-2" min="${year}-09-01" max="${year + 1}-05-31"></td>
+                <td class="duration"></td>
+                <td><input type="checkbox" class="h-5 w-5" onchange="updateDateRestrictions(this.parentElement.parentElement)"></td>
+                <td>
+                    <select class="w-full border rounded px-2">
+                        <option value="pending">待停電</option>
+                        <option value="ongoing">進行中</option>
+                        <option value="completed">已完工</option>
+                    </select>
+                </td>
+                <td class="status"></td>
+                <td><button class="bg-red-500 text-white px-2 py-1 rounded" onclick="deleteRow(this)">刪除</button></td>
+            `;
+            tbody.appendChild(row);
+            row.querySelectorAll('select, input').forEach(input => input.addEventListener('input', () => { checkConflicts(); saveData(); }));
+            row.querySelector('input[type="checkbox"]').addEventListener('change', () => updateDateRestrictions(row));
+            saveData();
+            checkConflicts();
+        }
+
+        // 刪除列
+        function deleteRow(button) {
+            button.parentElement.parentElement.remove();
+            saveData();
+            checkConflicts();
+        }
+
+        // 匯出資料
+        function exportData() {
+            const rows = document.querySelectorAll('#tableBody tr');
+            const data = [];
+            rows.forEach(row => {
+                const line = row.cells[0].querySelector('select').value;
+                const section = row.cells[1].querySelector('input').value.trim();
+                const vendor = row.cells[2].querySelector('select').value;
+                const startDate = row.cells[3].querySelector('input').value;
+                const endDate = row.cells[4].querySelector('input').value;
+                const summerAllowed = row.cells[6].querySelector('input').checked;
+                const status = row.cells[7].querySelector('select').value;
+                if (line && vendor && startDate && endDate) {
+                    data.push({ line, section, vendor, startDate, endDate, summerAllowed, status });
+                }
+            });
+            const json = JSON.stringify(data, null, 2);
+            const blob = new Blob([json], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'outage_schedule.json';
+            a.click();
+            URL.revokeObjectURL(url);
+        }
+
+        // 頁面載入時恢復資料
+        document.addEventListener('DOMContentLoaded', loadData);
+    </script>
+</body>
+</html>
